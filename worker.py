@@ -34,6 +34,12 @@ POLL_SECONDS = 5          # キューを何秒ごとに見るか
 TIMEOUT_SECONDS = 900     # 1回の生成の待ち時間の上限 (CPU推論は遅いので長め)
 MAX_ATTEMPTS = 3          # 失敗が何回続いたら failed へ移すか
 
+# 全リクエスト共通の設定 (2026-12-05 実測に基づく効率化)
+# モデルや num_ctx が変わるたびに再読み込み (10秒以上) が走るので、
+# 設定は全ジョブで統一し、モデルもなるべく1つに寄せるのが一番効く。
+FIXED_OPTIONS = {"temperature": 0, "num_predict": 256, "num_ctx": 2048}
+KEEP_ALIVE = "30m"        # 使ったモデルを30分メモリに残す
+
 
 def log(message):
     """時刻つきでログファイルと画面に1行書く。"""
@@ -43,12 +49,17 @@ def log(message):
         f.write(line + "\n")
 
 
-def ask_ollama(prompt, model):
+def ask_ollama(prompt, model, extra_options=None):
     """Ollama に1回質問して、結果の dict を返す。"""
+    options = dict(FIXED_OPTIONS)
+    if extra_options:
+        options.update(extra_options)
     body = json.dumps({
         "model": model,
         "prompt": prompt,
         "stream": False,
+        "keep_alive": KEEP_ALIVE,
+        "options": options,
     }).encode("utf-8")
     req = urllib.request.Request(
         OLLAMA_URL, data=body,
@@ -59,20 +70,31 @@ def ask_ollama(prompt, model):
 
 
 def read_job(job_path):
-    """仕事ファイルを読んで (prompt, model) を返す。"""
+    """仕事ファイルを読んで (prompt, model, options) を返す。"""
     if job_path.suffix == ".json":
         data = json.loads(job_path.read_text(encoding="utf-8"))
-        return data["prompt"], data.get("model", DEFAULT_MODEL)
+        return data["prompt"], data.get("model", DEFAULT_MODEL), data.get("options")
     # .txt は中身がそのままプロンプト
-    return job_path.read_text(encoding="utf-8"), DEFAULT_MODEL
+    return job_path.read_text(encoding="utf-8"), DEFAULT_MODEL, None
+
+
+def peek_model(job_path):
+    """並び替え用に、仕事のモデル名だけ先に読む (読めなければ既定モデル)。"""
+    try:
+        if job_path.suffix == ".json":
+            data = json.loads(job_path.read_text(encoding="utf-8"))
+            return data.get("model", DEFAULT_MODEL)
+    except Exception:
+        pass
+    return DEFAULT_MODEL
 
 
 def process(job_path, attempts):
     """仕事を1件処理する。成功したら True。"""
-    prompt, model = read_job(job_path)
+    prompt, model, extra_options = read_job(job_path)
     log(f"開始: {job_path.name} (model={model})")
     start = time.time()
-    result = ask_ollama(prompt, model)
+    result = ask_ollama(prompt, model, extra_options)
     seconds = round(time.time() - start, 1)
 
     out = {
@@ -100,10 +122,12 @@ def main():
     attempts = {}  # 仕事名 -> 失敗回数
 
     while True:
-        jobs = sorted(QUEUE_DIR.glob("*.json")) + sorted(QUEUE_DIR.glob("*.txt"))
+        jobs = list(QUEUE_DIR.glob("*.json")) + list(QUEUE_DIR.glob("*.txt"))
         if not jobs:
             time.sleep(POLL_SECONDS)
             continue
+        # 同じモデルの仕事を続けて処理する (モデルの入れ替えは再読み込みで高い)
+        jobs.sort(key=lambda p: (peek_model(p), p.name))
 
         job_path = jobs[0]
         try:
